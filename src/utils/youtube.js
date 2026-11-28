@@ -1,6 +1,7 @@
 const { ax } = require("./http");
 const { JERRY_HEADERS } = require("../config");
 const CryptoJS = require("crypto-js");
+const { createHash } = require("crypto");
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━
 // FAST YOUTUBE SEARCH
@@ -103,7 +104,7 @@ async function fastYoutubeSearch(query) {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━
 // SONG BACKENDS
 //
-// David, Savetube, and Jerexd are all raced
+// David, Savetube, Jerexd and Y2Down are all raced
 // together via Promise.any() — whichever responds
 // successfully FIRST is used immediately.
 //
@@ -213,6 +214,144 @@ async function fetchSongJerexd(url) {
   };
 }
 
+// --- Y2Down (y2down.cc / p.savenow.to) ---
+// Flow: scrape API key -> PoW challenge -> solve -> verify (token)
+//       -> start download -> poll progress until a URL is ready
+const Y2_UA =
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36";
+
+const Y2_HEADERS = {
+  accept: "*/*",
+  "accept-language": "en-US,en;q=0.9",
+  origin: "https://y2down.cc",
+  referer: "https://y2down.cc/",
+  "sec-ch-ua": '"Chromium";v="139", "Not;A=Brand";v="99"',
+  "sec-ch-ua-mobile": "?1",
+  "sec-ch-ua-platform": '"Android"',
+  "user-agent": Y2_UA
+};
+
+const Y2_KEY_TTL = 30 * 60 * 1000;
+let y2KeyCache = { key: null, time: 0 };
+
+async function y2GetApiKey() {
+  if (y2KeyCache.key && Date.now() - y2KeyCache.time < Y2_KEY_TTL) {
+    return y2KeyCache.key;
+  }
+  const { data } = await ax.get("https://y2down.cc/js/shared/savenow-api.js", {
+    headers: { "user-agent": Y2_UA, referer: "https://y2down.cc/" },
+    timeout: 8000
+  });
+  const m = String(data).match(/DEFAULT_API_KEY\s*=\s*["']([a-zA-Z0-9]+)["']/);
+  if (!m) throw new Error("y2down api key not found");
+  y2KeyCache = { key: m[1], time: Date.now() };
+  return m[1];
+}
+
+// sha256(salt + ":" + nonce) must start with `difficulty` zeros.
+// Yields to the event loop regularly so it never blocks other requests.
+async function y2SolvePoW(salt, difficulty, ctrl) {
+  const d = Number(difficulty);
+  const prefix = "0".repeat(d);
+  let nonce = 0;
+  const startedAt = Date.now();
+
+  while (true) {
+    const hex = createHash("sha256").update(`${salt}:${nonce}`).digest("hex");
+    if (hex.startsWith(prefix)) return nonce;
+    nonce++;
+    if (nonce % 5000 === 0) {
+      if (ctrl?.cancelled) throw new Error("cancelled");
+      if (Date.now() - startedAt > 15000) throw new Error("y2down pow timeout");
+      await new Promise(r => setImmediate(r));
+    }
+  }
+}
+
+async function fetchSongY2Down(url, ctrl) {
+  const apiKey = await y2GetApiKey();
+
+  // 1. challenge
+  const { data: ch } = await ax.get("https://p.savenow.to/api/pow/challenge", {
+    headers: Y2_HEADERS,
+    timeout: 8000
+  });
+  if (!ch?.salt) throw new Error("y2down challenge failed");
+
+  // 2. solve
+  const nonce = await y2SolvePoW(ch.salt, ch.difficulty, ctrl);
+
+  // 3. verify -> bearer token
+  const { data: ver } = await ax.post(
+    "https://p.savenow.to/api/pow/verify",
+    {
+      salt: ch.salt,
+      difficulty: ch.difficulty,
+      expires_at: ch.expires_at,
+      signature: ch.signature,
+      nonce
+    },
+    {
+      headers: { ...Y2_HEADERS, "content-type": "application/json", accept: "application/json" },
+      timeout: 8000
+    }
+  );
+  if (!ver?.success || !ver?.token) throw new Error("y2down verify failed");
+
+  const authHeaders = { ...Y2_HEADERS, authorization: `Bearer ${ver.token}` };
+
+  // 4. start download job
+  const { data: job } = await ax.get(
+    `https://p.savenow.to/api/v2/download?format=mp3&url=${encodeURIComponent(url)}&apikey=${apiKey}`,
+    { headers: authHeaders, timeout: 10000 }
+  );
+
+  // Some responses may already contain the final link
+  const direct = job?.url || job?.download_url;
+  const progressId = job?.id || job?.progress_id || job?.stream_id || job?.download_id;
+  if (direct) {
+    return {
+      title: job.title || null,
+      duration: job.duration || null,
+      quality: "128kbps",
+      thumbnail: job.thumbnail || job.cover || null,
+      downloadUrl: direct,
+      source: "y2down"
+    };
+  }
+  if (!progressId) throw new Error("y2down progress id missing");
+
+  // 5. poll progress
+  for (let i = 0; i < 25; i++) {
+    if (ctrl?.cancelled) throw new Error("cancelled");
+    await new Promise(r => setTimeout(r, 1500));
+
+    const { data: d } = await ax.get(
+      `https://p.savenow.to/api/progress?id=${progressId}`,
+      { headers: authHeaders, timeout: 8000 }
+    );
+
+    const status = d?.status || d?.state;
+    if (status === "error" || status === "failed") {
+      throw new Error("y2down job failed");
+    }
+
+    const dl = d?.url || d?.download_url;
+    if (dl) {
+      return {
+        title: d.title || job?.title || null,
+        duration: d.duration || job?.duration || null,
+        quality: "128kbps",
+        thumbnail: d.thumbnail || d.cover || job?.thumbnail || null,
+        downloadUrl: dl,
+        source: "y2down"
+      };
+    }
+  }
+
+  throw new Error("y2down timeout");
+}
+
 async function fetchSongJerry(url) {
   const { data } = await ax.get(
     `https://jerrycoder.oggyapi.workers.dev/down/ytmp3?url=${encodeURIComponent(url)}`,
@@ -233,17 +372,25 @@ async function fetchSongJerry(url) {
   };
 }
 
-// David, Savetube, and Jerexd race together —
+// David, Savetube, Jerexd and Y2Down race together —
 // first successful response wins. Jerry is the last-resort
-// fallback, only tried if all three of those fail.
+// fallback, only tried if all of those fail.
+// `ctrl.cancelled` lets the slower Y2Down job stop polling
+// as soon as another backend has already won.
 async function getSongResult(videoUrl) {
+  const ctrl = { cancelled: false };
+
   try {
     return await Promise.any([
       fetchSongDavid(videoUrl),
       fetchSongSavetube(videoUrl),
-      fetchSongJerexd(videoUrl)
+      fetchSongJerexd(videoUrl),
+      fetchSongY2Down(videoUrl, ctrl)
     ]);
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    ctrl.cancelled = true;
+  }
 
   try {
     return await fetchSongJerry(videoUrl);
@@ -258,5 +405,6 @@ module.exports = {
   fetchSongDavid,
   fetchSongSavetube,
   fetchSongJerexd,
+  fetchSongY2Down,
   fetchSongJerry
 };
