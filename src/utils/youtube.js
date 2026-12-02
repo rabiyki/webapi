@@ -104,9 +104,9 @@ async function fastYoutubeSearch(query) {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━
 // SONG BACKENDS
 //
-// David, Savetube, Jerexd and Y2Down are all raced
-// together via Promise.any() — whichever responds
-// successfully FIRST is used immediately.
+// Nayan is tried FIRST. If it fails, David, Savetube,
+// Jerexd and Y2Down are raced together via Promise.any() —
+// whichever responds successfully FIRST is used.
 //
 // Jerry is kept as the FINAL fallback, only called if
 // every single one of the raced backends fails.
@@ -114,6 +114,33 @@ async function fastYoutubeSearch(query) {
 // Both /api/song and /api/play call getSongResult() so
 // any backend added here automatically applies to both.
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+// --- Nayan (nayan-video-downloader.vercel.app) --- tried FIRST
+async function fetchSongNayan(url) {
+  const { data: res } = await ax.get(
+    "https://nayan-video-downloader.vercel.app/ytdown",
+    {
+      params: { url },
+      headers: { Accept: "application/json" },
+      timeout: 15000
+    }
+  );
+
+  if (!res?.status || !res?.data?.audio) {
+    throw new Error("nayan source unavailable");
+  }
+
+  const s = res.data;
+
+  return {
+    title: s.title,
+    duration: s.duration || null,
+    quality: s.quality || null,
+    thumbnail: s.thumbnail || null,
+    downloadUrl: s.audio,
+    source: "nayan"
+  };
+}
 
 async function fetchSongDavid(url) {
   const { data } = await ax.get(
@@ -372,12 +399,17 @@ async function fetchSongJerry(url) {
   };
 }
 
-// David, Savetube, Jerexd and Y2Down race together —
-// first successful response wins. Jerry is the last-resort
-// fallback, only tried if all of those fail.
+// Nayan is tried first. If it fails, David, Savetube, Jerexd
+// and Y2Down race together — first successful response wins.
+// Jerry is the last-resort fallback, only tried if all fail.
 // `ctrl.cancelled` lets the slower Y2Down job stop polling
 // as soon as another backend has already won.
 async function getSongResult(videoUrl) {
+  // Nayan goes first; on any error fall through to the old chain
+  try {
+    return await fetchSongNayan(videoUrl);
+  } catch (_) {}
+
   const ctrl = { cancelled: false };
 
   try {
@@ -402,6 +434,7 @@ async function getSongResult(videoUrl) {
 module.exports = {
   fastYoutubeSearch,
   getSongResult,
+  fetchSongNayan,
   fetchSongDavid,
   fetchSongSavetube,
   fetchSongJerexd,
