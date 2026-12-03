@@ -11,6 +11,7 @@ const { createHash } = require("crypto");
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 const searchCache = new Map();
+const searchInflight = new Map(); // key -> Promise (requests in progress)
 const SEARCH_CACHE_TTL = 20 * 60 * 1000;
 
 function normalizeVideo(v) {
@@ -91,14 +92,22 @@ async function fastYoutubeSearch(query) {
     return cached.video;
   }
 
-  const video = await Promise.any([
+  // Same query already being searched right now -> share that one lookup
+  if (searchInflight.has(key)) return searchInflight.get(key);
+
+  const p = Promise.any([
     searchViaDanzy(query),
     searchViaRabbit(query),
     searchViaDirect(query)
-  ]);
+  ])
+    .then(video => {
+      searchCache.set(key, { video, time: Date.now() });
+      return video;
+    })
+    .finally(() => searchInflight.delete(key));
 
-  searchCache.set(key, { video, time: Date.now() });
-  return video;
+  searchInflight.set(key, p);
+  return p;
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -534,7 +543,7 @@ async function fetchSongJerry(url) {
 // fallback, only tried if all of those fail.
 // `ctrl.cancelled` lets the slower Y2Down job stop polling
 // as soon as another backend has already won.
-async function getSongResult(videoUrl) {
+async function resolveSong(videoUrl) {
   // Saif v3 -> Saif -> Nayan, one by one; on any error fall through
   for (const fn of [fetchSongSaifV3, fetchSongSaif, fetchSongNayan]) {
     try {
@@ -561,6 +570,42 @@ async function getSongResult(videoUrl) {
   } catch (_) {}
 
   throw new Error("all sources failed");
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━
+// REQUEST DEDUP
+// If the same song is requested 2-3 times at the same moment,
+// only ONE real run of the backends happens; every caller
+// gets that same result. The entry is removed as soon as the
+// run finishes (success or fail), so later requests start fresh.
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+const songInflight = new Map(); // key -> Promise (requests in progress)
+
+function extractVideoId(u) {
+  try {
+    const x = new URL(u);
+    const h = x.hostname.replace(/^www\.|^m\./, "");
+    if (h === "youtu.be") return x.pathname.split("/")[1] || null;
+    if (h.endsWith("youtube.com")) {
+      if (x.searchParams.get("v")) return x.searchParams.get("v");
+      const m = x.pathname.match(/^\/(?:shorts|embed|live)\/([\w-]{6,})/);
+      if (m) return m[1];
+    }
+  } catch (_) {}
+  return null;
+}
+
+function getSongResult(videoUrl) {
+  // youtu.be/x?si=... and youtube.com/watch?v=x count as the same song
+  const id = extractVideoId(videoUrl);
+  const key = id ? `id:${id}` : `url:${String(videoUrl).trim()}`;
+
+  if (songInflight.has(key)) return songInflight.get(key);
+
+  const p = resolveSong(videoUrl).finally(() => songInflight.delete(key));
+  songInflight.set(key, p);
+  return p;
 }
 
 module.exports = {
