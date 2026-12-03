@@ -104,9 +104,9 @@ async function fastYoutubeSearch(query) {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━
 // SONG BACKENDS
 //
-// Nayan is tried FIRST. If it fails, David, Savetube,
-// Jerexd and Y2Down are raced together via Promise.any() —
-// whichever responds successfully FIRST is used.
+// Order: Saif v3 -> Saif -> Nayan (one by one), then David,
+// Savetube, Jerexd and Y2Down raced together via Promise.any()
+// — whichever responds successfully FIRST is used.
 //
 // Jerry is kept as the FINAL fallback, only called if
 // every single one of the raced backends fails.
@@ -115,7 +115,136 @@ async function fastYoutubeSearch(query) {
 // any backend added here automatically applies to both.
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-// --- Nayan (nayan-video-downloader.vercel.app) --- tried FIRST
+// --- Saif API (Heroku) ---
+// The Heroku app link changes from time to time, so the live base URL is
+// read from a GitHub raw file (cached 10 min). The last known base is the
+// fallback if that file is unreachable or its link doesn't work.
+// API keys: edit SAIF_DEFAULT_KEYS below, or set SAIF_API_KEYS="key1,key2" in the env.
+// They are rotated round-robin; a key that hits its limit is skipped for
+// 30 minutes and the next key is tried automatically.
+const SAIF_BASE_JSON =
+  "https://raw.githubusercontent.com/iTx-Sarkar/iTx-Sarkar/refs/heads/main/base.json";
+const SAIF_FALLBACK_BASE = "https://saif-apis-ce176759cbda.herokuapp.com";
+// Built-in keys (used when SAIF_API_KEYS env is not set). Add more here.
+const SAIF_DEFAULT_KEYS = [
+  "sk-46da4318dea078175b422817",
+  "freekey"
+];
+const SAIF_KEYS = (process.env.SAIF_API_KEYS || SAIF_DEFAULT_KEYS.join(","))
+  .split(",")
+  .map(k => k.trim())
+  .filter(Boolean);
+const SAIF_BASE_TTL = 10 * 60 * 1000;
+const SAIF_KEY_COOLDOWN = 30 * 60 * 1000;
+
+let saifBaseCache = { bases: [], time: 0 };
+const saifKeyBadUntil = new Map();
+let saifKeyIdx = 0;
+
+async function getSaifBases() {
+  if (saifBaseCache.bases.length && Date.now() - saifBaseCache.time < SAIF_BASE_TTL) {
+    return saifBaseCache.bases;
+  }
+
+  let found = [];
+  try {
+    const { data } = await ax.get(SAIF_BASE_JSON, {
+      timeout: 5000,
+      responseType: "text",
+      transformResponse: [r => r],
+      headers: { "Cache-Control": "no-cache" }
+    });
+    // The file isn't strict JSON, so just pull every URL out of the text
+    found = (String(data).match(/https?:\/\/[^\s"',}\]]+/g) || []).map(u =>
+      u.replace(/\/+$/, "")
+    );
+  } catch (_) {}
+
+  const bases = [...new Set([...found, SAIF_FALLBACK_BASE])];
+  // If the GitHub file couldn't be read, retry it again after ~1 min
+  const time = found.length ? Date.now() : Date.now() - SAIF_BASE_TTL + 60 * 1000;
+  saifBaseCache = { bases, time };
+  return bases;
+}
+
+function saifKeyOrder(start) {
+  const n = SAIF_KEYS.length;
+
+  const order = [];
+  for (let i = 0; i < n; i++) order.push(SAIF_KEYS[(start + i) % n]);
+
+  const now = Date.now();
+  const live = order.filter(k => (saifKeyBadUntil.get(k) || 0) < now);
+  return live.length ? live : order; // all cooling down -> try anyway
+}
+
+function isSaifKeyProblem(e) {
+  if (e?.keyProblem) return true;
+  const st = e?.response?.status;
+  if (st === 401 || st === 403 || st === 429) return true;
+  let body = "";
+  try { body = JSON.stringify(e?.response?.data || ""); } catch (_) {}
+  return /limit|quota|api.?key/i.test(body);
+}
+
+function fmtDuration(sec) {
+  if (typeof sec !== "number") return sec || null;
+  const m = Math.floor(sec / 60);
+  const r = Math.floor(sec % 60);
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
+async function fetchSaif(endpoint, url, source) {
+  const bases = await getSaifBases();
+  let lastErr = new Error("saif source unavailable");
+
+  // rotate which key goes first, once per call (spreads the daily limit)
+  const start = saifKeyIdx;
+  saifKeyIdx = (saifKeyIdx + 1) % SAIF_KEYS.length;
+
+  for (const base of bases) {
+    for (const key of saifKeyOrder(start)) {
+      try {
+        const { data } = await ax.get(`${base}/api/download/${endpoint}`, {
+          params: { key, url, type: "mp3", quality: "320" },
+          headers: { "x-api-key": key, Accept: "application/json" },
+          timeout: 20000
+        });
+
+        const d = data?.data;
+        if (!data?.success || !d?.downloadUrl) {
+          const err = new Error(data?.message || data?.error || "saif source unavailable");
+          err.keyProblem = /limit|quota|key/i.test(err.message);
+          throw err;
+        }
+
+        return {
+          title: d.title,
+          duration: fmtDuration(d.duration),
+          quality: d.quality || null,
+          thumbnail: d.thumbnail || null,
+          downloadUrl: d.downloadUrl,
+          source
+        };
+      } catch (e) {
+        lastErr = e;
+        if (isSaifKeyProblem(e)) {
+          // limit / bad key -> cool this key down, try the next key
+          saifKeyBadUntil.set(key, Date.now() + SAIF_KEY_COOLDOWN);
+          continue;
+        }
+        break; // base/network problem -> try the next base URL
+      }
+    }
+  }
+
+  throw lastErr;
+}
+
+const fetchSongSaifV3 = url => fetchSaif("youtubev3", url, "saif-v3");
+const fetchSongSaif = url => fetchSaif("youtube", url, "saif");
+
+// --- Nayan (nayan-video-downloader.vercel.app) --- tried after the two Saif APIs
 async function fetchSongNayan(url) {
   const { data: res } = await ax.get(
     "https://nayan-video-downloader.vercel.app/ytdown",
@@ -399,16 +528,19 @@ async function fetchSongJerry(url) {
   };
 }
 
-// Nayan is tried first. If it fails, David, Savetube, Jerexd
-// and Y2Down race together — first successful response wins.
-// Jerry is the last-resort fallback, only tried if all fail.
+// Saif v3, Saif and Nayan are tried first, one after another.
+// If all fail, David, Savetube, Jerexd and Y2Down race together —
+// first successful response wins. Jerry is the last-resort
+// fallback, only tried if all of those fail.
 // `ctrl.cancelled` lets the slower Y2Down job stop polling
 // as soon as another backend has already won.
 async function getSongResult(videoUrl) {
-  // Nayan goes first; on any error fall through to the old chain
-  try {
-    return await fetchSongNayan(videoUrl);
-  } catch (_) {}
+  // Saif v3 -> Saif -> Nayan, one by one; on any error fall through
+  for (const fn of [fetchSongSaifV3, fetchSongSaif, fetchSongNayan]) {
+    try {
+      return await fn(videoUrl);
+    } catch (_) {}
+  }
 
   const ctrl = { cancelled: false };
 
@@ -434,6 +566,8 @@ async function getSongResult(videoUrl) {
 module.exports = {
   fastYoutubeSearch,
   getSongResult,
+  fetchSongSaifV3,
+  fetchSongSaif,
   fetchSongNayan,
   fetchSongDavid,
   fetchSongSavetube,
