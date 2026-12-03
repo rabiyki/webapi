@@ -215,7 +215,7 @@ async function fetchSaif(endpoint, url, source) {
     for (const key of saifKeyOrder(start)) {
       try {
         const { data } = await ax.get(`${base}/api/download/${endpoint}`, {
-          params: { key, url, type: "mp3", quality: "320" },
+          params: { key, url, type: "mp3", quality: "128" },
           headers: { "x-api-key": key, Accept: "application/json" },
           timeout: 20000
         });
