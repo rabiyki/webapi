@@ -1,9 +1,12 @@
 // Encryption helpers for stored session creds.
-// Requires STORAGE_KEY env: 32 random bytes, base64.
+// STORAGE_KEY env is optional: 32 random bytes, base64.
 //   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+// With a key, creds are encrypted. Without one, they are stored as plain text.
 
 const crypto = require("crypto");
 const mongoose = require("mongoose");
+
+const PLAIN = "plain:"; // marks a session stored without encryption
 
 function getKey() {
   const raw = process.env.STORAGE_KEY;
@@ -15,7 +18,7 @@ function getKey() {
 
 function encryptText(text) {
   const key = getKey();
-  if (!key) throw new Error("STORAGE_KEY not set");
+  if (!key) return PLAIN + Buffer.from(text, "utf-8").toString("base64");
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const body = Buffer.concat([cipher.update(text, "utf-8"), cipher.final()]);
@@ -23,8 +26,9 @@ function encryptText(text) {
 }
 
 function decryptText(b64) {
+  if (b64.startsWith(PLAIN)) return Buffer.from(b64.slice(PLAIN.length), "base64").toString("utf-8");
   const key = getKey();
-  if (!key) throw new Error("STORAGE_KEY not set");
+  if (!key) throw new Error("This session is encrypted. Set STORAGE_KEY to read it.");
   const blob = Buffer.from(b64, "base64");
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, blob.subarray(0, 12));
   decipher.setAuthTag(blob.subarray(12, 28));
