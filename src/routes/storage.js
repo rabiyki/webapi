@@ -1,12 +1,13 @@
 // WhatsApp session storage in MongoDB. Each session is encrypted and
 // deleted automatically 30 days after it was stored (TTL index on StoredSession).
 //
-//   POST   /api/storage/session       {number, files}  store session     [token]
-//   GET    /api/storage/session/:id                    fetch session      [token]
-//   DELETE /api/storage/session/:id                    delete session     [token]
+//   POST   /api/storage/session       {number, files}  store session     [token, optional]
+//   GET    /api/storage/session/:id                    fetch session      [token, optional]
+//   DELETE /api/storage/session/:id                    delete session     [token, optional]
 //
-// Auth: header "Authorization: Bearer <STORAGE_TOKEN>".
-// Env: STORAGE_TOKEN, STORAGE_KEY (see .env.example).
+// Auth is optional. If STORAGE_TOKEN is set, these routes need the header
+// "Authorization: Bearer <STORAGE_TOKEN>". If it is not set, they are open.
+// If STORAGE_KEY is set, sessions are encrypted before they are stored.
 
 const express = require("express");
 const crypto = require("crypto");
@@ -29,7 +30,7 @@ const PUBLIC_BASE_URL =(process.env.PUBLIC_BASE_URL || "https://api.rabbitxmd.si
 
 function tokenOk(req) {
   const expected = process.env.STORAGE_TOKEN;
-  if (!expected) return false;
+  if (!expected) return true; // no token set: no token needed
   const h = req.headers.authorization || "";
   const given = h.startsWith("Bearer ") ? h.slice(7) : "";
   const a = Buffer.from(given);
@@ -38,9 +39,6 @@ function tokenOk(req) {
 }
 
 function requireToken(req, res, next) {
-  if (!process.env.STORAGE_TOKEN || !process.env.STORAGE_KEY) {
-    return res.status(503).json({ success: false, creator: CREATOR, message: "Storage not configured" });
-  }
   if (!tokenOk(req)) {
     return res.status(401).json({ success: false, creator: CREATOR, message: "Unauthorized" });
   }
