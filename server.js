@@ -36,6 +36,8 @@ const gdriveRouter = require("./src/routes/gdrive");
 const web2apkRouter = require("./src/routes/web2apk");
 const reactQueueRouter = require("./src/routes/reactQueue"); // GET /react, /react/poll, /react/ack, /checkreact (in-memory only)
 const storageRouter = require("./src/routes/storage"); // POST|GET|DELETE /api/storage/session (encrypted, kept 30 days in MongoDB)
+const relayRouter = require("./src/routes/relay"); // ANY /relay/:agentId/* — webhook for panels with no domain/IP
+const { attachRelayWS } = require("./src/utils/relay");
 
 const app = express();
 app.disable("x-powered-by");
@@ -103,12 +105,19 @@ app.use(ffGroupRouter);
 app.use(infoRouter);
 app.use(wapairRouter); // GET /pair  GET /qr  — Ably multi-server, least-sessions
 app.use(storageRouter); // must be before proxyRouter
+app.use(relayRouter); // ANY /relay/:agentId/* — must come before proxyRouter's /:code catch-all
 app.use(proxyRouter); // short-link stream proxy — must be mounted LAST
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // SOCKET.IO
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 attachSocketHandlers(io);
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// RELAY WEBSOCKET — panels with no domain/IP
+// connect out to us at ws(s)://HOST/relay/ws
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+attachRelayWS(server);
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // AUTO MEMORY CLEANUP — 30s
