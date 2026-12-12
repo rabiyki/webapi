@@ -25,6 +25,7 @@
     "socket.io": "^4.7.5",
     "telegram": "^2.26.22",
     "ably": "^2.6.1",
+    "ws": "^8.18.0",
     "https-proxy-agent": "^7.0.5",
     "socks-proxy-agent": "^8.0.4",
     "tslib": "2.8.1"
